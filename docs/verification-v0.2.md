@@ -36,11 +36,14 @@ Independent review found a collection-membership race during generation. A
 transactional guard and SQL scope check fixed it; a failing-then-passing regression
 pins the behavior. No remaining material source finding was established.
 
-The original localhost:8080 deployment and primary knowledge volume have **not**
-been upgraded. Automatic approval review rejected the combined stop/backup/deploy
-action because explicit authorization for that target was required. No primary
-backup was created by the rejected command. The isolated review workspace remains
-available; deployment requires the user's separate approval.
+After the user's explicit authorization on 2026-12-08, the primary localhost:8080
+deployment was upgraded to v0.2. A consistent pre-upgrade archive was saved under
+the ignored .tools/backups directory and passed SQLite integrity verification.
+Comparison with the post-upgrade snapshot confirmed that both existing documents
+and both ready-source chunks, including embeddings, were unchanged. The new
+workspace tables are present; health reports local models ready, and the document,
+collection and conversation APIs respond successfully. The isolated review
+containers were stopped; their volumes were retained.
 
 These are focused local checks, not a full accessibility audit, broad PDF compatibility
 certification, model-quality evaluation or a claim that the new GitHub CI run passed.
