@@ -34,6 +34,12 @@ app.Use(async (context, next) =>
         if (!Uri.TryCreate(origin.ToString(), UriKind.Absolute, out var source) || source.Authority != context.Request.Host.Value) { context.Response.StatusCode = 403; return; }
     }
     try { await next(); }
+    catch (WorkspaceConflictException e)
+    {
+        if (context.Response.HasStarted) throw;
+        context.Response.StatusCode = 409;
+        await context.Response.WriteAsJsonAsync(new { error = e.Message });
+    }
     catch (Exception e) when (e is ArgumentException or BadHttpRequestException or InvalidDataException)
     {
         if (context.Response.HasStarted) throw;
@@ -45,7 +51,7 @@ app.UseRateLimiter();
 app.UseDefaultFiles();
 app.UseStaticFiles();
 app.MapGet("/api/health", async (OllamaService ollama, CancellationToken ct) => Results.Ok(new { app = "LocalLens", ollama = await ollama.Health(ct), maxUploadMb = 20, repositoryRootConfigured = Directory.Exists(options.RepositoryRoot) }));
-app.MapGet("/api/documents", (KnowledgeStore store) => Results.Ok(store.List().Select(d => new { d.Id, d.Name, d.Kind, d.GroupName, d.RelativePath, d.Status, d.Error, d.Progress, d.ChunkCount, d.Size, d.Model, d.CreatedAt, needsReindex = d.Status == "ready" && d.Model != options.EmbeddingModel })));
+app.MapGet("/api/documents", (string? collectionId, KnowledgeStore store) => Results.Ok(store.List(collectionId: collectionId).Select(d => new { d.Id, d.Name, d.Kind, d.GroupName, d.RelativePath, d.Status, d.Error, d.Progress, d.ChunkCount, d.Size, d.Model, d.CreatedAt, d.CollectionId, d.HasOriginal, needsReindex = d.Status == "ready" && d.Model != options.EmbeddingModel })));
 app.MapGet("/api/documents/{id}", (string id, KnowledgeStore store) => store.Get(id) is { } doc ? Results.Ok(doc) : Results.NotFound(new { error = "Source not found." }));
 app.MapDelete("/api/documents/{id}", (string id, KnowledgeStore store) => store.Delete(id) ? Results.NoContent() : Results.NotFound());
 app.MapPost("/api/documents/{id}/retry", (string id, KnowledgeStore store) => store.Retry(id) ? Results.Accepted() : Results.BadRequest(new { error = "Source does not exist or is already indexing." })).RequireRateLimiting("ingest");
@@ -56,7 +62,9 @@ app.MapPost("/api/documents", async (HttpRequest request, KnowledgeStore store, 
     var file = form.Files.GetFile("file");
     if (file == null || file.Length <= 0 || file.Length > LensOptions.MaxUploadBytes) return Results.BadRequest(new { error = "Choose a file between 1 byte and 20 MB." });
     using var memory = new MemoryStream(); await file.CopyToAsync(memory, ct);
-    var doc = DocumentReader.Read(file.FileName, memory.ToArray()); store.Add(doc);
+    var bytes = memory.ToArray();
+    var doc = DocumentReader.Read(file.FileName, bytes);
+    store.Add(doc, doc.Kind == "pdf" ? bytes : null, form["collectionId"].FirstOrDefault());
     return Results.Accepted($"/api/documents/{doc.Id}", new { doc.Id, doc.Name, doc.Status });
 }).DisableAntiforgery().RequireRateLimiting("ingest");
 app.MapPost("/api/repositories", (RepositoryRequest request, KnowledgeStore store) =>
@@ -64,7 +72,8 @@ app.MapPost("/api/repositories", (RepositoryRequest request, KnowledgeStore stor
     if (!Directory.Exists(options.RepositoryRoot)) return Results.BadRequest(new { error = "Repository root is unavailable. Configure Lens:RepositoryRoot or the Compose repository mount." });
     var root = RepositoryScanner.Resolve(options.RepositoryRoot, request.Path ?? ".");
     if (!Directory.Exists(root)) return Results.BadRequest(new { error = "Repository directory not found." });
-    var existing = store.List(); var added = 0; var skipped = 0; var errors = new List<object>();
+    if (request.CollectionId != null && !store.CollectionExists(request.CollectionId)) return Results.BadRequest(new { error = "Collection not found." });
+    var existing = store.List(collectionId: request.CollectionId); var added = 0; var skipped = 0; var errors = new List<object>();
     var group = "Repository: " + (string.IsNullOrWhiteSpace(request.Path) || request.Path == "." ? new DirectoryInfo(root).Name : request.Path.Replace('\\', '/'));
     foreach (var file in RepositoryScanner.Files(root).Take(2001))
     {
@@ -74,43 +83,16 @@ app.MapPost("/api/repositories", (RepositoryRequest request, KnowledgeStore stor
         try
         {
             if (new FileInfo(file).Length > LensOptions.MaxUploadBytes) throw new ArgumentException("File exceeds 20 MB.");
-            store.Add(DocumentReader.Read(Path.GetFileName(file), File.ReadAllBytes(file), group, relative)); added++;
+            var bytes = File.ReadAllBytes(file);
+            var document = DocumentReader.Read(Path.GetFileName(file), bytes, group, relative);
+            store.Add(document, document.Kind == "pdf" ? bytes : null, request.CollectionId); added++;
         }
         catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException) { skipped++; errors.Add(new { name = relative, error = e is ArgumentException ? e.Message : "Cannot read this file." }); }
     }
     return Results.Accepted(value: new { added, skipped, errors });
 }).RequireRateLimiting("ingest");
-app.MapGet("/api/graph", (KnowledgeStore store) => Results.Ok(FileGraph.Build(store.List(includeContent: true))));
-app.MapPost("/api/chat", async (ChatRequest request, KnowledgeStore store, OllamaService ollama, HttpContext context) =>
-{
-    if (string.IsNullOrWhiteSpace(request.Question) || request.Question.Length > 4000 || (request.History?.Length ?? 0) > 20 || (request.DocumentIds?.Length ?? 0) > 500)
-    {
-        context.Response.StatusCode = 400; await context.Response.WriteAsJsonAsync(new { error = "Use a question of 1–4,000 characters, at most 20 history messages and 500 source IDs." }); return;
-    }
-    if (request.History?.Any(h => h.Content == null || h.Content.Length > 8000 || h.Role is not ("user" or "assistant")) == true) { context.Response.StatusCode = 400; await context.Response.WriteAsJsonAsync(new { error = "Invalid chat history." }); return; }
-    context.Response.ContentType = "text/event-stream";
-    context.Response.Headers.CacheControl = "no-cache";
-    context.Response.Headers["X-Accel-Buffering"] = "no";
-    var ct = context.RequestAborted;
-    async Task Send(string type, object data) { await context.Response.WriteAsync($"event: {type}\ndata: {JsonSerializer.Serialize(data, json)}\n\n", ct); await context.Response.Body.FlushAsync(ct); }
-    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromMinutes(5));
-    try
-    {
-        var eligible = store.List().Any(d => d.Status == "ready" && d.Model == options.EmbeddingModel && (request.DocumentIds == null || request.DocumentIds.Length == 0 || request.DocumentIds.Contains(d.Id)));
-        if (!eligible) { await Send("error", new { message = "No indexed sources match this selection and embedding model. Upload documents or reindex the selected sources." }); return; }
-        var vector = await ollama.Embed(request.Question, true, timeout.Token);
-        var evidence = store.Search(vector, options.EmbeddingModel, request.DocumentIds);
-        await Send("sources", evidence);
-        if (evidence.Count == 0) { await Send("token", new { text = "I could not find relevant evidence in the selected documents. Try a more specific question." }); await Send("done", new { }); return; }
-        await foreach (var token in ollama.Chat(request.Question, request.History, evidence, timeout.Token)) await Send("token", new { text = token });
-        await Send("done", new { });
-    }
-    catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-    catch (Exception e)
-    {
-        app.Logger.LogWarning("Chat failed: {ErrorType}", e.GetType().Name);
-        if (!ct.IsCancellationRequested) await Send("error", new { message = "Local model request failed or timed out. Check Ollama and the configured models, then try again." });
-    }
-}).RequireRateLimiting("chat");
+app.MapGet("/api/graph", (string? collectionId, KnowledgeStore store) => Results.Ok(FileGraph.Build(store.List(includeContent: true, collectionId: collectionId))));
+app.MapWorkspace();
+app.MapChat(options);
 app.MapFallback((HttpContext context) => context.Request.Path.StartsWithSegments("/api") ? Results.NotFound() : File.Exists(Path.Combine(app.Environment.WebRootPath ?? "wwwroot", "index.html")) ? Results.File(Path.Combine(app.Environment.WebRootPath ?? "wwwroot", "index.html"), "text/html") : Results.NotFound(new { error = "Frontend not built. Run the Vite client or use Docker Compose." }));
 app.Run();

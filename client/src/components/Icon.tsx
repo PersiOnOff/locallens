@@ -1,5 +1,7 @@
 import type { CSSProperties } from 'react'
 const paths: Record<string, string> = {
+  edit: 'm15 5 4 4M4 20l5-1L21 7l-4-4L5 15l-1 5Z',
+  download: 'M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4',
   sun: 'M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z',
   moon: 'M20.9 13A9 9 0 0 1 11 3.1 9 9 0 1 0 20.9 13Z',
   plus: 'M12 5v14M5 12h14',

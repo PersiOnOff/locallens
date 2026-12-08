@@ -11,6 +11,8 @@ def port():
 
 class Ollama(http.server.BaseHTTPRequestHandler):
     fail = False
+    slow = False
+    chat_messages = []
     def log_message(self, *args): pass
     def do_GET(self):
         self.send_response(200); self.send_header('Content-Type','application/json'); self.end_headers()
@@ -26,8 +28,10 @@ class Ollama(http.server.BaseHTTPRequestHandler):
             if isinstance(values,str): values = [values]
             self.wfile.write(json.dumps({'model':payload['model'],'embeddings':[[1.0,0.1] for _ in values],'total_duration':1,'load_duration':1,'prompt_eval_count':10}).encode())
         elif self.path == '/api/chat':
+            type(self).chat_messages = payload.get('messages', [])
             for content,done in [('Refunds are available ',False),('within 30 days [1].',False),('',True)]:
                 self.wfile.write((json.dumps({'model':payload['model'],'created_at':'2026-11-10T00:00:00Z','message':{'role':'assistant','content':content},'done':done,'done_reason':'stop' if done else None})+'\n').encode()); self.wfile.flush()
+                if type(self).slow: time.sleep(1)
         else:
             raise AssertionError('Unexpected Ollama endpoint: '+self.path)
 

@@ -1,19 +1,20 @@
 {
   "name": "locallens-client",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test": "node --test ../tests/client-stream.test.ts ../tests/import-dialog-focus.test.ts"
+    "test": "node --test ../tests/*.test.ts"
   },
   "dependencies": {
     "@types/cytoscape": "^3.21.9",
     "@types/react-syntax-highlighter": "^15.5.13",
     "cytoscape": "^3.34.4",
+    "pdfjs-dist": "6.5.438",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-markdown": "^10.1.0",

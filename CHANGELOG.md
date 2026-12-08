@@ -2,7 +2,16 @@
 
 ## [Unreleased]
 
-Prepared for the initial `v0.1.0` release.
+### v0.2 workspace improvements
+
+- Durable conversations with rename, Unicode title/message search, Markdown export and continuation using server-owned history.
+- Persisted source snapshots and partial/error states, including interrupted-generation recovery after restart.
+- Collections with scoped retrieval, upload/import assignment and non-destructive removal.
+- Stored original PDFs and a local PDF.js page viewer with selectable text and exact normalized citation highlights.
+- Matching-original attachment for legacy PDFs, preserving document IDs and embeddings.
+- Additive SQLite migration and coverage for old databases, scope isolation and original-file range requests.
+
+### Initial v0.1 feature set
 
 ### Added
 
