@@ -78,6 +78,30 @@ The theme switch stays in the header, and your choice stays in this browser.
 - **Local inference.** Embeddings and answers run through Ollama. No cloud provider or telemetry is configured.
 - **Explore connections.** Import a local folder and browse a graph of resolved relative imports and Markdown links.
 - **Persistent and inspectable.** SQLite stores sources, chunks and vectors; model weights live in a separate Docker volume. Interrupted indexing resumes after restart.
+- **Conversations with a home.** Resume saved chats after a reload, search their titles and messages, rename them and export Markdown with evidence snapshots.
+- **Collections with a clear scope.** Create separate libraries and move documents between them. New chats use the selected collection; deleting a collection keeps its documents and conversations.
+- **Read the original PDF.** A PDF citation opens its stored page with an exact normalized text highlight when a match is found. Original files, rendering and the viewer worker stay local.
+
+## What's new in v0.2
+
+The sidebar now includes saved conversations and a collection selector. Choose a
+collection before starting a new conversation; uploads and repository imports go
+into that collection. A conversation keeps its collection when resumed. You can
+still narrow an individual question with the document checkboxes.
+
+Use the current chat's **Export** button to download Markdown, including retrieved
+passage snapshots. History search covers titles and message content. Failed and
+interrupted answers remain visible; only completed exchanges are used as model
+history for the next turn.
+
+Click a PDF citation to open the original page. The viewer provides page controls,
+zoom and selectable text. If extraction order or normalization prevents an exact
+match, it says so and shows the extracted evidence instead of inventing a highlight.
+PDF page colors are preserved in both themes.
+
+![v0.2 PDF citation opened at the original page with its exact passage highlighted](docs/media/v0.2-pdf-dark.jpg)
+
+*Captured with fictional sample text in the local v0.2 verification workspace.*
 
 ## Configuration
 
@@ -100,9 +124,35 @@ After changing models, run `docker compose up --build` again to download them. E
 docker compose down
 ```
 
-This preserves named `knowledge` and `models` volumes. Document deletion removes that source and its chunks from SQLite. Existing answer transcripts in an open browser session can still contain retrieved excerpts until you start a new conversation. Chat history is held only in browser memory.
+This preserves named `knowledge` and `models` volumes. Chat history, source snapshots
+and new original PDFs are stored in SQLite. Deleting a document removes its indexed
+chunks and retained original, but **saved conversations keep their historical text
+and evidence snapshots**. Delete the relevant conversations as well if you need to
+remove those copies. Exported Markdown files are outside the app's control.
 
-Back up the `knowledge` volume while the app is stopped. It contains extracted source text and embeddings, not original PDF binaries. Volume deletion permanently removes its data; routine `down` does not delete volumes.
+Back up the `knowledge` volume while the app is stopped. It now contains extracted
+text, embeddings, collections, saved conversations and retained PDF binaries.
+Volume deletion permanently removes its data; routine `down` does not delete volumes.
+
+### Upgrading from v0.1
+
+Stop the app and back up the knowledge volume before upgrading. Run
+`docker compose up --build` with the updated source. The migration adds separate
+tables; it does not rewrite existing documents, chunks or embeddings. Existing
+documents appear under **All documents** and can be assigned to a collection in
+their source preview. Chat tabs from v0.1 existed only in browser memory and cannot
+be recovered from the database.
+
+v0.1 did not retain PDF binaries. For an older PDF, choose **View / attach original
+PDF**, then attach the same source file. Each page's extracted text must match the
+stored snapshot. The document ID, index and existing citations are preserved. For
+a revised PDF, upload it as a new document instead.
+
+The schema expansion is additive: a v0.1 application can still read its original
+tables, and the new tables remain in place on rollback. It cannot display v0.2 chats,
+collections or retained originals. A downgraded app will not manage the new tables'
+lifecycle; avoid writes while downgraded and prefer restoring the stopped pre-upgrade
+backup when a full rollback is needed.
 
 ## How it works
 
@@ -131,7 +181,7 @@ Citations are model-generated pointers to retrieved excerpts, **not a guarantee 
 | Source files    | C#, TS/JS/React, Python, Java, Go, Rust, HTML/CSS, SQL, shell, JSON/YAML/XML, csproj                       |
 | File graph      | Relative `from`, `import`, `require` and Markdown links; conservative heuristic, not a full compiler graph |
 
-Initial single-user limits: **20 MB/file**, **300,000 extracted characters/file**, **500 PDF pages**, **300 chunks/file**, **500 sources/library**, **2,000 candidate files/import**. One indexing worker and one concurrent chat request keep local load bounded. Exact SQLite vector search is intended for small personal libraries; large corpora need a dedicated vector index. Questions are limited to 4,000 characters. Request timeout is five minutes.
+Initial single-user limits: **20 MB/file**, **300,000 extracted characters/file**, **500 PDF pages**, **300 chunks/file**, **500 sources/library**, **2,000 candidate files/import**, **100 collections**, **200 conversations** and **250 questions/conversation**. One indexing worker and one concurrent chat request keep local load bounded. Exact SQLite vector search is intended for small personal libraries; large corpora need a dedicated vector index. Questions are limited to 4,000 characters. Request timeout is five minutes. Retaining originals and conversations increases the size of the knowledge volume.
 
 Scanned PDFs must be OCR-processed before uploading. Password-protected or invalid PDFs fail with an actionable message. Images, binary files, archives, remote URL ingestion, remote Git cloning and autonomous code execution are out of scope. Import scanning skips symlinks, dotfiles, VCS/build/dependency folders, lock files and common secret/credential filenames. **This is not a secret detector**: review the mounted folder before importing. Configuration files may contain sensitive data.
 
@@ -167,6 +217,7 @@ Open http://localhost:5173. Vite proxies `/api` to http://127.0.0.1:5080. Produc
 dotnet build SelfHostedAi.slnx
 dotnet run --project tests/LocalLens.Tests
 python tests/smoke.py
+python tests/workspace_smoke.py
 npm --prefix client ci
 npm --prefix client test
 npm --prefix client run lint
@@ -174,7 +225,7 @@ npm --prefix client run build
 docker compose config --quiet
 ```
 
-The console suite tests chunk coverage, overlap, vectors, path confinement, SQLite persistence and model isolation. The Python integration suite starts the real API and SQLite against a deterministic local Ollama **protocol fixture**; it verifies upload, indexing, streaming, citations, graph, provider failure, retry and deletion. Fixture tests do not measure model quality. With Compose and both models ready, run `python tests/real_smoke.py` for a real-model check using the fictional refund policy; it leaves that sample in your library. GitHub Actions runs these checks and builds the production container.
+The console suite tests chunk coverage, overlap, vectors, path confinement, SQLite persistence and model isolation. The Python integration suites start the real API and SQLite against a deterministic local Ollama **protocol fixture**. They verify the original workflow and v0.2 migration, collection isolation, original-PDF bytes/ranges/attachment, durable history, Unicode search, export, restart, source snapshots, failure and cancellation. Client tests cover streaming and PDF highlight mapping. Fixture tests do not measure model quality. With Compose and both models ready, run `python tests/real_smoke.py` for a real-model check using the fictional refund policy; it leaves that sample in your library. GitHub Actions runs these checks and builds the production container.
 
 ## Troubleshooting
 

@@ -7,10 +7,12 @@ export function FileGraph({
   onDocument,
   revision,
   theme,
+  collectionId,
 }: {
   theme: 'light' | 'dark'
   onDocument: (id: string) => void
   revision: string
+  collectionId: string | null
 }) {
   const container = useRef<HTMLDivElement>(null)
   const cy = useRef<cytoscape.Core | null>(null)
@@ -18,7 +20,9 @@ export function FileGraph({
   const [error, setError] = useState('')
   useEffect(() => {
     let active = true
-    api<GraphData>('/graph')
+    api<GraphData>(
+      `/graph${collectionId ? `?collectionId=${encodeURIComponent(collectionId)}` : ''}`,
+    )
       .then((d) => {
         if (active) {
           setData(d)
@@ -31,7 +35,7 @@ export function FileGraph({
     return () => {
       active = false
     }
-  }, [revision])
+  }, [revision, collectionId])
   useEffect(() => {
     if (!container.current) return
     const palette = getComputedStyle(document.documentElement)

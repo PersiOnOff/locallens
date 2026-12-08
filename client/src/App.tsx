@@ -1,13 +1,30 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import type { ChangeEvent, FormEvent, DragEvent } from 'react'
 import { api, post, streamChat } from './api'
-import type { DocumentInfo, Evidence, Health, Message } from './api'
+import type {
+  CollectionInfo,
+  ConversationInfo,
+  DocumentInfo,
+  Evidence,
+  Health,
+  Message,
+  SavedConversation,
+} from './api'
 import { Icon } from './components/Icon'
 import { Answer } from './components/Answer'
+import { CollectionPicker } from './components/CollectionPicker'
+import { ConversationLibrary } from './components/ConversationLibrary'
+import { NameDialog } from './components/NameDialog'
+import type { NameDialogRequest } from './components/NameDialog'
+import type { PdfRequest } from './components/PdfViewer'
 const FileGraph = lazy(() =>
   import('./components/FileGraph').then((m) => ({ default: m.FileGraph })),
 )
+const PdfViewer = lazy(() =>
+  import('./components/PdfViewer').then((m) => ({ default: m.PdfViewer })),
+)
 import './App.css'
+import './workspace.css'
 
 function sizeLabel(bytes: number) {
   return bytes < 1024
@@ -38,13 +55,40 @@ function App() {
     document.documentElement.dataset.theme = next
     setTheme(next)
   }
-  const [documents, setDocuments] = useState<DocumentInfo[]>([]),
+  const [allDocuments, setDocuments] = useState<DocumentInfo[]>([]),
     [health, setHealth] = useState<Health | null>(null)
+  const [collections, setCollections] = useState<CollectionInfo[]>([])
+  const [collectionId, setCollectionId] = useState<string | null>(null)
+  const [conversations, setConversations] = useState<ConversationInfo[]>([])
+  const [conversation, setConversation] = useState<ConversationInfo | null>(null)
+  const [historyQuery, setHistoryQuery] = useState(''),
+    [historyRevision, setHistoryRevision] = useState(0)
+  const [loadingConversation, setLoadingConversation] = useState(() => {
+    try {
+      return Boolean(localStorage.getItem('locallens-active-conversation'))
+    } catch {
+      return false
+    }
+  })
+  const [nameDialog, setNameDialog] = useState<NameDialogRequest | null>(null)
+  const [pdfRequest, setPdfRequest] = useState<PdfRequest | null>(null),
+    [pdfRevision, setPdfRevision] = useState(0)
+  const [attaching, setAttaching] = useState(false),
+    [attachmentError, setAttachmentError] = useState('')
+  const loadEpoch = useRef(0),
+    originalInput = useRef<HTMLInputElement>(null),
+    attachTarget = useRef<string | null>(null)
+  const documents = allDocuments.filter(
+    (document) => !collectionId || document.collectionId === collectionId,
+  )
+  const collectionName =
+    collections.find((collection) => collection.id === collectionId)?.name ?? 'All documents'
   const [view, setView] = useState<'chat' | 'graph'>('chat'),
     [query, setQuery] = useState(''),
     [filter, setFilter] = useState('')
-  const [selected, setSelected] = useState<string[]>([]),
+  const [selectedIds, setSelected] = useState<string[]>([]),
     [messages, setMessages] = useState<Message[]>([])
+  const selected = selectedIds.filter((id) => documents.some((doc) => doc.id === id))
   const [busy, setBusy] = useState(false),
     [uploading, setUploading] = useState(false),
     [dragging, setDragging] = useState(false)
@@ -61,10 +105,239 @@ function App() {
     bottom = useRef<HTMLDivElement>(null),
     textarea = useRef<HTMLTextAreaElement>(null)
   const refresh = useCallback(async () => {
-    const docs = await api<DocumentInfo[]>('/documents')
+    const [docs, groups] = await Promise.all([
+      api<DocumentInfo[]>('/documents'),
+      api<CollectionInfo[]>('/collections'),
+    ])
     setDocuments(docs)
-    setSelected((ids) => ids.filter((id) => docs.some((d) => d.id === id)))
+    setCollections(groups)
+    setCollectionId((current) =>
+      current && !groups.some((group) => group.id === current) ? null : current,
+    )
+    setPreview((current) =>
+      current ? { ...current, ...docs.find((doc) => doc.id === current.id) } : null,
+    )
   }, [])
+  useEffect(() => {
+    let live = true
+    const abort = new AbortController()
+    const timer = setTimeout(() => {
+      void api<ConversationInfo[]>(`/conversations?q=${encodeURIComponent(historyQuery)}`, {
+        signal: abort.signal,
+      })
+        .then((chats) => {
+          if (live) setConversations(chats)
+        })
+        .catch((e) => {
+          if (live && e.name !== 'AbortError') setError(e.message)
+        })
+    }, 180)
+    return () => {
+      live = false
+      clearTimeout(timer)
+      abort.abort()
+    }
+  }, [historyQuery, historyRevision])
+  function rememberConversation(id: string | null) {
+    try {
+      if (id) localStorage.setItem('locallens-active-conversation', id)
+      else localStorage.removeItem('locallens-active-conversation')
+    } catch {
+      /* Optional browser preference. */
+    }
+  }
+  const openConversation = useCallback(async (id: string) => {
+    if (controller.current) return
+    const epoch = ++loadEpoch.current
+    setLoadingConversation(true)
+    try {
+      const saved = await api<SavedConversation>(`/conversations/${id}`)
+      if (epoch !== loadEpoch.current) return
+      setConversation(saved)
+      setMessages(saved.messages)
+      setCollectionId(saved.collectionId)
+      setSelected([])
+      setView('chat')
+      setPreview(null)
+      setActiveEvidence(null)
+      setSidebarOpen(false)
+      rememberConversation(id)
+    } catch (e) {
+      if (epoch === loadEpoch.current) {
+        setError((e as Error).message)
+        rememberConversation(null)
+      }
+    } finally {
+      if (epoch === loadEpoch.current) setLoadingConversation(false)
+    }
+  }, [])
+  useEffect(() => {
+    let id: string | null = null
+    try {
+      id = localStorage.getItem('locallens-active-conversation')
+    } catch {
+      /* No stored conversation. */
+    }
+    if (!id) return
+    let live = true
+    const epoch = ++loadEpoch.current,
+      abort = new AbortController()
+    void api<SavedConversation>(`/conversations/${id}`, { signal: abort.signal })
+      .then((saved) => {
+        if (!live || epoch !== loadEpoch.current) return
+        setConversation(saved)
+        setMessages(saved.messages)
+        setCollectionId(saved.collectionId)
+        setSelected([])
+      })
+      .catch((e) => {
+        if (live && epoch === loadEpoch.current && e.name !== 'AbortError') {
+          setError(e.message)
+          rememberConversation(null)
+        }
+      })
+      .finally(() => {
+        if (live && epoch === loadEpoch.current) setLoadingConversation(false)
+      })
+    return () => {
+      live = false
+      abort.abort()
+    }
+  }, [])
+  const recoveringAnswer = !busy && messages.some((message) => message.status === 'streaming')
+  useEffect(() => {
+    if (!recoveringAnswer || !conversation?.id) return
+    let live = true,
+      pending = false
+    const timer = setInterval(() => {
+      if (pending) return
+      pending = true
+      void api<SavedConversation>(`/conversations/${conversation.id}`)
+        .then((saved) => {
+          if (live) {
+            setConversation(saved)
+            setMessages(saved.messages)
+          }
+        })
+        .catch(() => {
+          /* Keep saved partial text available offline. */
+        })
+        .finally(() => {
+          pending = false
+        })
+    }, 1000)
+    return () => {
+      live = false
+      clearInterval(timer)
+    }
+  }, [recoveringAnswer, conversation?.id])
+  function newConversation(nextCollection = collectionId) {
+    if (busy) return
+    loadEpoch.current++
+    setLoadingConversation(false)
+    setConversation(null)
+    setMessages([])
+    setCollectionId(nextCollection)
+    setSelected([])
+    setView('chat')
+    setActiveEvidence(null)
+    setPreview(null)
+    setSidebarOpen(false)
+    rememberConversation(null)
+  }
+  function renameConversation(chat: ConversationInfo) {
+    setNameDialog({
+      title: 'Rename conversation',
+      initial: chat.title,
+      submit: async (title) => {
+        await api(`/conversations/${chat.id}`, { ...post({ title }), method: 'PATCH' })
+        setConversation((current) => (current?.id === chat.id ? { ...current, title } : current))
+        setHistoryRevision((value) => value + 1)
+      },
+    })
+  }
+  async function deleteConversation(chat: ConversationInfo) {
+    if (!window.confirm(`Delete “${chat.title}” and its saved messages? Documents are kept.`))
+      return
+    try {
+      await api(`/conversations/${chat.id}`, { method: 'DELETE' })
+      if (conversation?.id === chat.id) newConversation()
+      setHistoryRevision((value) => value + 1)
+    } catch (e) {
+      setError((e as Error).message)
+    }
+  }
+  function createCollection() {
+    setNameDialog({
+      title: 'Create a collection',
+      initial: '',
+      submit: async (name) => {
+        const created = await api<CollectionInfo>('/collections', post({ name }))
+        await refresh()
+        newConversation(created.id)
+      },
+    })
+  }
+  function renameCollection(group: CollectionInfo) {
+    setNameDialog({
+      title: 'Rename collection',
+      initial: group.name,
+      submit: async (name) => {
+        await api(`/collections/${group.id}`, { ...post({ name }), method: 'PATCH' })
+        await refresh()
+      },
+    })
+  }
+  async function removeCollection(group: CollectionInfo) {
+    if (
+      !window.confirm(
+        `Remove “${group.name}”? Documents and saved chats are kept. Chats from this collection will use All documents for future questions.`,
+      )
+    )
+      return
+    try {
+      await api(`/collections/${group.id}`, { method: 'DELETE' })
+      if (collectionId === group.id) newConversation(null)
+      await refresh()
+      setHistoryRevision((value) => value + 1)
+      setNotice('Collection removed. Its documents and conversations were kept.')
+    } catch (e) {
+      setError((e as Error).message)
+    }
+  }
+  async function assignCollection(id: string, value: string | null) {
+    try {
+      await api(`/documents/${id}/collection`, { ...post({ collectionId: value }), method: 'PUT' })
+      await refresh()
+    } catch (e) {
+      setError((e as Error).message)
+    }
+  }
+  function attachOriginal(id: string) {
+    setAttachmentError('')
+    attachTarget.current = id
+    originalInput.current?.click()
+  }
+  async function saveOriginal(file: File) {
+    const id = attachTarget.current
+    if (!id) return
+    setAttaching(true)
+    setError('')
+    setAttachmentError('')
+    try {
+      const body = new FormData()
+      body.append('file', file)
+      await api(`/documents/${id}/original`, { method: 'PUT', body })
+      await refresh()
+      setPdfRevision((value) => value + 1)
+      setNotice('Matching original attached. Existing citations and indexing were preserved.')
+    } catch (e) {
+      setAttachmentError((e as Error).message)
+    } finally {
+      setAttaching(false)
+      if (originalInput.current) originalInput.current.value = ''
+    }
+  }
   useEffect(() => {
     let live = true
     const load = () =>
@@ -105,6 +378,8 @@ function App() {
   function showEvidence(source: Evidence) {
     setActiveEvidence(source)
     setPreview(null)
+    if (source.page)
+      setPdfRequest({ documentId: source.documentId, page: source.page, quote: source.text })
   }
   async function upload(files: FileList | File[]) {
     if (uploading) return
@@ -121,6 +396,7 @@ function App() {
       try {
         const data = new FormData()
         data.append('file', file)
+        if (collectionId) data.append('collectionId', collectionId)
         await api('/documents', { method: 'POST', body: data })
         count++
       } catch (e) {
@@ -158,7 +434,7 @@ function App() {
         added: number
         skipped: number
         errors: { name: string; error: string }[]
-      }>('/repositories', post({ path: repoPath }))
+      }>('/repositories', post({ path: repoPath, collectionId }))
       setNotice(
         `${result.added} files added; ${result.skipped} skipped.${
           result.errors.length
@@ -181,16 +457,13 @@ function App() {
   async function ask(event?: FormEvent, suggestion?: string) {
     event?.preventDefault()
     const question = (suggestion || query).trim()
-    if (!question || busy) return
+    if (!question || busy || loadingConversation || recoveringAnswer) return
+    const epoch = ++loadEpoch.current
     setView('chat')
     setQuery('')
     setError('')
     setBusy(true)
-    const id = crypto.randomUUID(),
-      history = messages
-        .filter((m) => !m.error && m.content)
-        .slice(-8)
-        .map((m) => ({ role: m.role, content: m.content.slice(0, 4000) }))
+    const id = crypto.randomUUID()
     setMessages((current) => [
       ...current,
       { id: crypto.randomUUID(), role: 'user', content: question, sources: [] },
@@ -199,26 +472,53 @@ function App() {
     const update = (fn: (m: Message) => Message) =>
       setMessages((current) => current.map((m) => (m.id === id ? fn(m) : m)))
     controller.current = new AbortController()
+    let currentConversation = conversation
     try {
+      if (!currentConversation) {
+        currentConversation = await api<ConversationInfo>('/conversations', {
+          ...post({ collectionId }),
+          signal: controller.current.signal,
+        })
+        setConversation(currentConversation)
+        rememberConversation(currentConversation.id)
+      }
       await streamChat(
-        { question, documentIds: selected, history },
+        { question, documentIds: selected, conversationId: currentConversation.id },
         controller.current.signal,
         (event, data) => {
           if (event === 'sources') update((m) => ({ ...m, sources: data as Evidence[] }))
           if (event === 'token')
             update((m) => ({ ...m, content: m.content + (data as { text: string }).text }))
           if (event === 'error')
-            update((m) => ({ ...m, error: (data as { message: string }).message }))
+            update((m) => ({
+              ...m,
+              error: (data as { message: string }).message,
+              status: 'failed',
+            }))
+          if (event === 'done') update((m) => ({ ...m, status: 'complete' }))
         },
       )
     } catch (e) {
       update((m) => ({
         ...m,
         error: (e as Error).name === 'AbortError' ? 'Generation stopped.' : (e as Error).message,
+        status: (e as Error).name === 'AbortError' ? 'interrupted' : 'failed',
       }))
     } finally {
       setBusy(false)
       controller.current = null
+      setHistoryRevision((value) => value + 1)
+      if (currentConversation) {
+        try {
+          const saved = await api<SavedConversation>(`/conversations/${currentConversation.id}`)
+          if (epoch === loadEpoch.current) {
+            setConversation(saved)
+            setMessages(saved.messages)
+          }
+        } catch {
+          /* The visible partial response is retained when offline. */
+        }
+      }
       textarea.current?.focus()
     }
   }
@@ -266,17 +566,7 @@ function App() {
           </div>
           <Icon name="chevron" size={14} />
         </div>
-        <button
-          className="new-chat"
-          disabled={busy}
-          onClick={() => {
-            setMessages([])
-            setView('chat')
-            setActiveEvidence(null)
-            setPreview(null)
-            setSidebarOpen(false)
-          }}
-        >
+        <button className="new-chat" disabled={busy} onClick={() => newConversation()}>
           <Icon name="plus" />
           New conversation<span>↗</span>
         </button>
@@ -303,6 +593,25 @@ function App() {
             File connections<span className="nav-count">{documents.length}</span>
           </button>
         </nav>
+        <ConversationLibrary
+          conversations={conversations}
+          activeId={conversation?.id ?? null}
+          query={historyQuery}
+          onQuery={setHistoryQuery}
+          onOpen={(id) => void openConversation(id)}
+          onRename={renameConversation}
+          onDelete={(chat) => void deleteConversation(chat)}
+          disabled={busy || loadingConversation}
+        />
+        <CollectionPicker
+          collections={collections}
+          value={collectionId}
+          disabled={busy || loadingConversation}
+          onSelect={newConversation}
+          onCreate={createCollection}
+          onRename={renameCollection}
+          onDelete={(group) => void removeCollection(group)}
+        />
         <div className="library-heading">
           <span className="nav-label">YOUR LIBRARY</span>
           <span className="count-badge">{documents.length}</span>
@@ -401,6 +710,16 @@ function App() {
             if (e.target.files) void upload(e.target.files)
           }}
         />
+        <input
+          ref={originalInput}
+          className="sr-only"
+          type="file"
+          accept=".pdf"
+          aria-label="Attach original PDF file"
+          onChange={(event) => {
+            if (event.target.files?.[0]) void saveOriginal(event.target.files[0])
+          }}
+        />
         <div className="privacy-card">
           <Icon name="shield" size={18} />
           <div>
@@ -480,10 +799,52 @@ function App() {
               theme={theme}
               onDocument={openDocument}
               revision={documents.map((d) => d.id + d.status).join(',')}
+              collectionId={collectionId}
             />
           </Suspense>
         ) : (
           <>
+            {conversation && (
+              <div className="conversation-toolbar">
+                <div>
+                  <strong>{conversation.title}</strong>
+                  <span>
+                    <Icon name="folder" size={12} />
+                    {collectionName}
+                    <span className="saved-indicator">Saved locally</span>
+                  </span>
+                </div>
+                <div className="conversation-tools">
+                  <button
+                    className="icon-button"
+                    title="Rename conversation"
+                    aria-label="Rename current conversation"
+                    disabled={busy}
+                    onClick={() => renameConversation(conversation)}
+                  >
+                    <Icon name="edit" size={16} />
+                  </button>
+                  <a
+                    className="secondary"
+                    href={`/api/conversations/${conversation.id}/export`}
+                    download
+                  >
+                    <Icon name="download" size={14} />
+                    Export
+                  </a>
+                </div>
+              </div>
+            )}
+            {loadingConversation && (
+              <div className="notice-banner" role="status">
+                Opening your saved conversation…
+              </div>
+            )}
+            {recoveringAnswer && (
+              <div className="notice-banner" role="status">
+                Waiting for the local server to finish saving this answer…
+              </div>
+            )}
             <div className={`conversation ${messages.length ? 'has-messages' : ''}`}>
               {messages.length === 0 ? (
                 <div className="welcome">
@@ -622,7 +983,7 @@ function App() {
                 <div className="composer-bottom">
                   <span>
                     <Icon name="book" size={14} />
-                    {selected.length ? `${selected.length} selected sources` : 'All documents'}
+                    {selected.length ? `${selected.length} selected sources` : collectionName}
                     <span className="composer-divider">·</span>
                     {working ? `${working} indexing` : `${ready} ready`}
                   </span>
@@ -639,7 +1000,7 @@ function App() {
                     <button
                       type="submit"
                       className="send-button"
-                      disabled={!query.trim() || !ready}
+                      disabled={!query.trim() || !ready || loadingConversation || recoveringAnswer}
                       aria-label="Send question"
                     >
                       <Icon name="arrow" size={18} />
@@ -705,6 +1066,21 @@ function App() {
               <Icon name="book" size={15} />
               Read full document
             </button>
+            {activeEvidence.page && (
+              <button
+                className="secondary full-width open-original"
+                onClick={() =>
+                  setPdfRequest({
+                    documentId: activeEvidence.documentId,
+                    page: activeEvidence.page!,
+                    quote: activeEvidence.text,
+                  })
+                }
+              >
+                <Icon name="file" size={15} />
+                Open cited PDF page
+              </button>
+            )}
           </div>
         ) : preview ? (
           <div className="source-detail">
@@ -715,6 +1091,32 @@ function App() {
             <p className="source-path">
               {preview.groupName} / {preview.relativePath}
             </p>
+            <div className="document-collection-label">
+              <label htmlFor="document-collection">Collection</label>
+              <select
+                id="document-collection"
+                aria-label="Document collection"
+                value={preview.collectionId ?? ''}
+                disabled={busy}
+                onChange={(event) => void assignCollection(preview.id, event.target.value || null)}
+              >
+                <option value="">Unfiled</option>
+                {collections.map((group) => (
+                  <option key={group.id} value={group.id}>
+                    {group.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {preview.kind === 'pdf' && (
+              <button
+                className="secondary full-width open-original"
+                onClick={() => setPdfRequest({ documentId: preview.id, page: 1, quote: '' })}
+              >
+                <Icon name="book" size={15} />
+                {preview.hasOriginal ? 'Open original PDF' : 'View / attach original PDF'}
+              </button>
+            )}
             <div className="source-actions">
               <button
                 className="secondary"
@@ -786,6 +1188,26 @@ function App() {
           <span className="tiny-spark">✳</span> A little context changes everything.
         </div>
       </aside>
+      {nameDialog && <NameDialog request={nameDialog} onClose={() => setNameDialog(null)} />}
+      {pdfRequest && (
+        <Suspense
+          fallback={
+            <div className="modal-backdrop">
+              <p className="notice-banner">Opening PDF viewer…</p>
+            </div>
+          }
+        >
+          <PdfViewer
+            key={`${pdfRequest.documentId}:${pdfRequest.page}:${pdfRevision}:${pdfRequest.quote}`}
+            request={pdfRequest}
+            revision={pdfRevision}
+            attaching={attaching}
+            attachmentError={attachmentError}
+            onAttach={attachOriginal}
+            onClose={() => setPdfRequest(null)}
+          />
+        </Suspense>
+      )}
       {showImport && (
         <div
           className="modal-backdrop"

@@ -23,6 +23,7 @@ jobs:
       - run: dotnet build SelfHostedAi.slnx
       - run: dotnet run --project tests/LocalLens.Tests
       - run: python tests/smoke.py
+      - run: python tests/workspace_smoke.py
       - run: npm ci
         working-directory: client
       - run: npm test && npm run lint && npm run build

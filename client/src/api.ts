@@ -13,6 +13,8 @@ export interface DocumentInfo {
   needsReindex?: boolean
   content?: string
   pagesJson?: string
+  collectionId: string | null
+  hasOriginal: boolean
 }
 export interface Evidence {
   number: number
@@ -44,7 +46,24 @@ export interface Message {
   role: 'user' | 'assistant'
   content: string
   sources: Evidence[]
-  error?: string
+  error?: string | null
+  status?: 'streaming' | 'complete' | 'failed' | 'interrupted'
+}
+export interface CollectionInfo {
+  id: string
+  name: string
+  documentCount: number
+}
+export interface ConversationInfo {
+  id: string
+  title: string
+  collectionId: string | null
+  createdAt: string
+  updatedAt: string
+  messageCount: number
+}
+export interface SavedConversation extends ConversationInfo {
+  messages: Message[]
 }
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`/api${path}`, init)
@@ -57,7 +76,9 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
           : `Request failed (${response.status}).`),
     )
   }
-  return response.status === 204 || response.headers.get('content-length') === '0'
+  return response.status === 204 ||
+    response.headers.get('content-length') === '0' ||
+    !response.headers.get('content-type')?.includes('json')
     ? (undefined as T)
     : response.json()
 }

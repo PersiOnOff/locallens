@@ -38,6 +38,7 @@ Run the checks relevant to your change:
 dotnet build SelfHostedAi.slnx
 dotnet run --project tests/LocalLens.Tests
 python tests/smoke.py
+python tests/workspace_smoke.py
 npm --prefix client ci
 npm --prefix client test
 npm --prefix client run lint
